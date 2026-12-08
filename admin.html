@@ -135,7 +135,19 @@
             #order-mode-inventory, #order-mode-home {
                 flex: 1;
             }
+            /* Keep the search clear (X) button small inside the input */
+            #product-search-clear {
+                width: 2rem !important;
+            }
+            #product-search {
+                font-size: 16px; /* prevents iOS zoom on focus */
+            }
         }
+
+        /* Product search suggestions */
+        .search-suggestion { cursor: pointer; }
+        .search-suggestion.is-active,
+        .search-suggestion:hover { background: rgba(199, 162, 48, 0.15); }
 
         /* Modal Responsiveness */
         @media (max-width: 640px) {
@@ -223,6 +235,27 @@
               <button id="add-product-btn" class="gold-shimmer text-on-primary px-6 py-2.5 rounded-xl text-xs font-bold flex items-center gap-2 shadow-lg hover:brightness-110 transition-all">
                 <span class="material-symbols-outlined text-[18px]">add</span> Add Vehicle
               </button>
+            </div>
+          </div>
+
+          <!-- Product Search -->
+          <div class="space-y-2">
+            <div id="product-search-wrap" class="relative w-full md:max-w-xl">
+              <span class="material-symbols-outlined absolute left-3 top-1/2 -translate-y-1/2 text-neutral-500 pointer-events-none text-[20px]">search</span>
+              <input type="text" id="product-search" autocomplete="off" spellcheck="false"
+                     placeholder="Search cars or brands (e.g. byd seal, mercedes)"
+                     role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="product-search-suggestions"
+                     class="w-full rounded-xl pl-10 pr-10 py-3 text-sm outline-none" />
+              <button type="button" id="product-search-clear" aria-label="Clear search"
+                      class="hidden absolute right-2 top-1/2 -translate-y-1/2 w-8 h-8 rounded-full flex items-center justify-center text-neutral-400 hover:text-white hover:bg-white/10 transition-colors">
+                <span class="material-symbols-outlined text-[18px]">close</span>
+              </button>
+              <div id="product-search-suggestions" role="listbox"
+                   class="hidden absolute left-0 right-0 top-full mt-1 z-40 rounded-xl border border-outline-variant bg-[#1c1b1b] shadow-2xl overflow-hidden max-h-[60vh] overflow-y-auto"></div>
+            </div>
+            <div class="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-neutral-500">
+              <span id="product-search-count"></span>
+              <span id="product-search-drag-note" class="hidden text-primary/80">Drag-and-drop reordering is paused while searching. Clear the search to reorder.</span>
             </div>
           </div>
 

@@ -242,6 +242,8 @@ async function initAdmin() {
 
   document.getElementById("p-gallery").addEventListener("change", handleGalleryUpload);
   document.getElementById("add-color-variant-btn").addEventListener("click", () => addColorVariant());
+
+  initProductSearch();
 }
 
 async function handleGalleryUpload(e) {
@@ -380,7 +382,7 @@ async function loadProducts() {
   try {
     const data = currentOrderMode === 'home' ? await window.productsDb.getSpotlight() : await window.productsDb.getAll();
     currentProducts = data;
-    renderProducts(data);
+    refreshProductList();
     isOrderChanged = false;
     updateSaveOrderBtnVisibility();
   } catch (e) {
@@ -404,10 +406,22 @@ async function loadProducts() {
 
 function renderProducts(products) {
   const tbody = document.getElementById("products-table-body");
-  if (products.length === 0) { tbody.innerHTML = '<tr><td colspan="9" class="text-center py-4">No products found</td></tr>'; return; }
-  tbody.innerHTML = products.map((p, idx) => `
-    <tr draggable="true" ondragstart="window.handleProductDragStart(event)" data-index="${idx}" class="hover:bg-gray-50 dark:hover:bg-white/5 transition-colors cursor-move">
-      <td class="px-6 py-4"><span class="material-symbols-outlined text-gray-400">drag_indicator</span></td>
+  if (products.length === 0) {
+    tbody.innerHTML = isProductSearchActive()
+      ? '<tr><td colspan="10" class="text-center py-6 text-neutral-400">No match. Check the spelling or clear the search.</td></tr>'
+      : '<tr><td colspan="10" class="text-center py-4">No products found</td></tr>';
+    return;
+  }
+  // While searching, the rows shown are a subset of currentProducts, so drag-drop
+  // reordering is disabled (the drop handler splices currentProducts by data-index).
+  const dragEnabled = !isProductSearchActive();
+  tbody.innerHTML = products.map((p, idx) => {
+    // data-index always points at the car's position in currentProducts
+    const srcIdx = currentProducts.indexOf(p);
+    const dataIndex = srcIdx >= 0 ? srcIdx : idx;
+    return `
+    <tr ${dragEnabled ? 'draggable="true" ondragstart="window.handleProductDragStart(event)"' : 'draggable="false"'} data-index="${dataIndex}" class="hover:bg-gray-50 dark:hover:bg-white/5 transition-colors ${dragEnabled ? 'cursor-move' : ''}">
+      <td class="px-6 py-4">${dragEnabled ? '<span class="material-symbols-outlined text-gray-400">drag_indicator</span>' : ''}</td>
       <td class="px-6 py-4" data-label="Preview"><img src="${escapeHtml(optimizeImage(p.image_url, 400))}" class="h-10 w-16 object-cover rounded"></td>
       <td class="px-6 py-4 font-medium" data-label="Vehicle">${escapeHtml(p.name)}<br><span class="text-xs text-gray-500">${escapeHtml(p.name_ar || '')}</span></td>
       <td class="px-6 py-4" data-label="Sold"><input type="checkbox" ${p.is_sold_out ? 'checked' : ''} onchange="toggleSoldOut(${p.id}, this)" class="rounded text-primary"></td>
@@ -421,24 +435,291 @@ function renderProducts(products) {
         <button onclick="deleteProduct(${p.id})" class="text-red-500">Delete</button>
       </td>
     </tr>
-  `).join('');
+  `;
+  }).join('');
 }
 
 window.handleProductDragStart = function(e) {
+    if (isProductSearchActive()) { e.preventDefault(); return; }
     e.dataTransfer.setData("text/plain", e.target.dataset.index);
 };
 document.getElementById("products-table-body")?.addEventListener("dragover", e => e.preventDefault());
 document.getElementById("products-table-body")?.addEventListener("drop", e => {
     e.preventDefault();
-    const fromIdx = parseInt(e.dataTransfer.getData("text/plain"));
-    const toIdx = parseInt(e.target.closest("tr").dataset.index);
+    if (isProductSearchActive()) return; // never reorder a filtered view
+    const row = e.target.closest("tr");
+    if (!row) return;
+    const fromIdx = parseInt(e.dataTransfer.getData("text/plain"), 10);
+    const toIdx = parseInt(row.dataset.index, 10);
+    if (Number.isNaN(fromIdx) || Number.isNaN(toIdx)) return;
+    if (fromIdx < 0 || fromIdx >= currentProducts.length || toIdx < 0 || toIdx >= currentProducts.length) return;
     if (fromIdx === toIdx) return;
     const item = currentProducts.splice(fromIdx, 1)[0];
     currentProducts.splice(toIdx, 0, item);
     isOrderChanged = true;
-    renderProducts(currentProducts);
+    refreshProductList();
     updateSaveOrderBtnVisibility();
 });
+
+// --- Product Search (display-only filter; never modifies currentProducts) ---
+let searchSuggestions = [];
+let searchActiveIdx = -1;
+
+function getProductSearchInput() {
+    return document.getElementById("product-search");
+}
+
+function getProductSearchQuery() {
+    const input = getProductSearchInput();
+    return input && typeof input.value === "string" ? input.value : "";
+}
+
+function isProductSearchActive() {
+    return getProductSearchQuery().trim().length > 0;
+}
+
+// lowercase, trim, split into words (any non letter/digit is a separator)
+function searchTokenize(text) {
+    if (text === null || text === undefined) return [];
+    return String(text).toLowerCase().trim().split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+}
+
+// Edit distance where insert, delete, replace and swapping two neighbouring
+// letters ("sogn" -> "song") each count as 1 (optimal string alignment).
+function editDistance(a, b) {
+    if (a === b) return 0;
+    if (!a.length) return b.length;
+    if (!b.length) return a.length;
+    let prev2 = null;
+    let prev = Array.from({ length: b.length + 1 }, (_, j) => j);
+    for (let i = 1; i <= a.length; i++) {
+        const cur = [i];
+        for (let j = 1; j <= b.length; j++) {
+            const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+            cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost);
+            if (prev2 && i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) {
+                cur[j] = Math.min(cur[j], prev2[j - 2] + 1);
+            }
+        }
+        prev2 = prev;
+        prev = cur;
+    }
+    return prev[b.length];
+}
+
+// Score how well one query word matches one target word.
+// 0 = exact/prefix, 1 = substring, 2 = fuzzy (typo), null = no match.
+function scoreWordMatch(q, w) {
+    if (w.startsWith(q)) return 0;
+    if (w.includes(q)) return 1;
+    if (q.length < 3) return null; // 1-2 letters: too short for typo matching
+    const maxDist = q.length >= 7 ? 2 : 1;
+    if (Math.abs(w.length - q.length) <= maxDist && editDistance(q, w) <= maxDist) return 2;
+    // typo while still typing: compare against the start of the word
+    if (w.length > q.length && editDistance(q, w.slice(0, q.length)) <= maxDist) return 2;
+    return null;
+}
+
+// Every query word must match some target word. Returns total score (lower is better) or null.
+function scoreWords(queryWords, targetWords) {
+    if (!queryWords.length) return null;
+    let total = 0;
+    for (const q of queryWords) {
+        let best = null;
+        for (const w of targetWords) {
+            const s = scoreWordMatch(q, w);
+            if (s !== null && (best === null || s < best)) best = s;
+            if (best === 0) break;
+        }
+        if (best === null) return null;
+        total += best;
+    }
+    return total;
+}
+
+function productBrandName(p) {
+    if (p?.brands?.name) return p.brands.name;
+    const b = currentBrands.find(x => x.id === p?.brand_id);
+    return b ? b.name : "";
+}
+
+function productSearchWords(p) {
+    return searchTokenize(`${productBrandName(p)} ${p.name || ""} ${p.name_ar || ""}`);
+}
+
+// Returns matching products ranked by score (stable: ties keep list order).
+function searchProducts(query, products) {
+    const qWords = searchTokenize(query);
+    if (!qWords.length) return products.slice();
+    return products
+        .map((p, i) => ({ p, i, s: scoreWords(qWords, productSearchWords(p)) }))
+        .filter(r => r.s !== null)
+        .sort((a, b) => a.s - b.s || a.i - b.i)
+        .map(r => r.p);
+}
+
+function buildSearchSuggestions(query) {
+    const qWords = searchTokenize(query);
+    if (!qWords.length) return [];
+
+    // Brands: count cars per brand in the current list
+    const brandMap = new Map();
+    currentProducts.forEach(p => {
+        const name = productBrandName(p);
+        if (!name) return;
+        const key = p.brand_id ?? name;
+        if (!brandMap.has(key)) brandMap.set(key, { name, count: 0 });
+        brandMap.get(key).count++;
+    });
+    const brandHits = [...brandMap.values()]
+        .map(b => ({ ...b, s: scoreWords(qWords, searchTokenize(b.name)) }))
+        .filter(b => b.s !== null)
+        .sort((a, b) => a.s - b.s || a.name.localeCompare(b.name))
+        .map(b => ({ type: "brand", label: b.name, count: b.count, fill: b.name }));
+
+    const carHits = currentProducts
+        .map((p, i) => ({ p, i, s: scoreWords(qWords, productSearchWords(p)) }))
+        .filter(r => r.s !== null)
+        .sort((a, b) => a.s - b.s || a.i - b.i)
+        .map(({ p }) => {
+            const brand = productBrandName(p);
+            const label = `${brand} ${p.name || ""}`.trim();
+            return { type: "car", label, sub: p.name_ar || "", fill: label };
+        });
+
+    return [...brandHits, ...carHits].slice(0, 8);
+}
+
+function updateSearchCount(shown) {
+    const el = document.getElementById("product-search-count");
+    if (el) {
+        const total = currentProducts.length;
+        el.textContent = `Showing ${shown} of ${total} car${total === 1 ? "" : "s"}`;
+    }
+    const note = document.getElementById("product-search-drag-note");
+    if (note && note.classList) note.classList.toggle("hidden", !isProductSearchActive());
+    const clearBtn = document.getElementById("product-search-clear");
+    if (clearBtn && clearBtn.classList) clearBtn.classList.toggle("hidden", getProductSearchQuery().length === 0);
+}
+
+// Re-render the products table, applying the current search (display only).
+function refreshProductList() {
+    const list = isProductSearchActive()
+        ? searchProducts(getProductSearchQuery(), currentProducts)
+        : currentProducts;
+    renderProducts(list);
+    updateSearchCount(list.length);
+}
+
+function renderSearchSuggestions() {
+    const box = document.getElementById("product-search-suggestions");
+    const input = getProductSearchInput();
+    if (!box || !input) return;
+    if (!isProductSearchActive()) { closeSearchSuggestions(); return; }
+
+    if (!searchSuggestions.length) {
+        box.innerHTML = '<div class="px-4 py-3 text-sm text-neutral-400">No match</div>';
+    } else {
+        box.innerHTML = searchSuggestions.map((s, i) => `
+            <div id="product-search-opt-${i}" role="option" aria-selected="${i === searchActiveIdx}" data-sidx="${i}"
+                 class="search-suggestion ${i === searchActiveIdx ? 'is-active' : ''} flex items-center justify-between gap-3 px-4 py-2.5 text-sm border-b border-white/5 last:border-b-0">
+                <span class="flex items-center gap-2 min-w-0">
+                    <span class="material-symbols-outlined text-[18px] text-neutral-500 flex-shrink-0">${s.type === 'brand' ? 'sell' : 'directions_car'}</span>
+                    <span class="truncate">${escapeHtml(s.label)}</span>
+                </span>
+                <span class="text-xs text-neutral-500 flex-shrink-0 truncate max-w-[40%]" ${s.type === 'car' ? 'dir="rtl"' : ''}>${s.type === 'brand' ? `${s.count} car${s.count === 1 ? '' : 's'}` : escapeHtml(s.sub)}</span>
+            </div>
+        `).join('');
+    }
+    box.classList.remove("hidden");
+    input.setAttribute("aria-expanded", "true");
+    if (searchActiveIdx >= 0) {
+        input.setAttribute("aria-activedescendant", `product-search-opt-${searchActiveIdx}`);
+        document.getElementById(`product-search-opt-${searchActiveIdx}`)?.scrollIntoView({ block: "nearest" });
+    } else {
+        input.removeAttribute("aria-activedescendant");
+    }
+}
+
+function closeSearchSuggestions() {
+    const box = document.getElementById("product-search-suggestions");
+    const input = getProductSearchInput();
+    if (box) { box.classList.add("hidden"); box.innerHTML = ""; }
+    if (input) { input.setAttribute("aria-expanded", "false"); input.removeAttribute("aria-activedescendant"); }
+    searchActiveIdx = -1;
+}
+
+function selectSearchSuggestion(idx) {
+    const s = searchSuggestions[idx];
+    const input = getProductSearchInput();
+    if (!s || !input) return;
+    input.value = s.fill;
+    closeSearchSuggestions();
+    refreshProductList();
+}
+
+function initProductSearch() {
+    const input = getProductSearchInput();
+    const box = document.getElementById("product-search-suggestions");
+    const clearBtn = document.getElementById("product-search-clear");
+    if (!input || !box) return;
+
+    input.addEventListener("input", () => {
+        searchSuggestions = buildSearchSuggestions(input.value);
+        searchActiveIdx = -1;
+        refreshProductList();
+        renderSearchSuggestions();
+    });
+
+    input.addEventListener("focus", () => {
+        if (isProductSearchActive()) {
+            searchSuggestions = buildSearchSuggestions(input.value);
+            searchActiveIdx = -1;
+            renderSearchSuggestions();
+        }
+    });
+
+    input.addEventListener("keydown", (e) => {
+        const open = !box.classList.contains("hidden");
+        if (e.key === "ArrowDown") {
+            e.preventDefault();
+            if (!open) { searchSuggestions = buildSearchSuggestions(input.value); searchActiveIdx = -1; }
+            if (searchSuggestions.length) searchActiveIdx = (searchActiveIdx + 1) % searchSuggestions.length;
+            renderSearchSuggestions();
+        } else if (e.key === "ArrowUp") {
+            e.preventDefault();
+            if (!open) { searchSuggestions = buildSearchSuggestions(input.value); searchActiveIdx = -1; }
+            if (searchSuggestions.length) searchActiveIdx = searchActiveIdx <= 0 ? searchSuggestions.length - 1 : searchActiveIdx - 1;
+            renderSearchSuggestions();
+        } else if (e.key === "Enter") {
+            e.preventDefault();
+            if (open && searchActiveIdx >= 0) selectSearchSuggestion(searchActiveIdx);
+            else closeSearchSuggestions();
+        } else if (e.key === "Escape") {
+            if (open) closeSearchSuggestions();
+            else if (input.value) { input.value = ""; refreshProductList(); }
+        }
+    });
+
+    // mousedown (not click) so the choice registers before the input loses focus
+    box.addEventListener("mousedown", (e) => {
+        const opt = e.target.closest("[data-sidx]");
+        if (!opt) return;
+        e.preventDefault();
+        selectSearchSuggestion(parseInt(opt.dataset.sidx, 10));
+    });
+
+    input.addEventListener("blur", () => setTimeout(closeSearchSuggestions, 150));
+
+    clearBtn?.addEventListener("click", () => {
+        input.value = "";
+        closeSearchSuggestions();
+        refreshProductList();
+        input.focus();
+    });
+
+    updateSearchCount(currentProducts.length);
+}
 
 window.toggleSoldOut = async (id, cb) => {
     try { await window.productsDb.update(id, { is_sold_out: cb.checked }); showToast("Status updated"); }
@@ -451,10 +732,14 @@ window.toggleSpotlight = async (id, cb) => {
 };
 
 window.editProduct = (id) => { const p = currentProducts.find(x => x.id === id); if (p) openModal(p); };
-window.deleteProduct = (id) => showConfirm("Delete this vehicle?", async () => {
-    try { await window.productsDb.delete(id); showToast("Deleted"); loadProducts(); }
-    catch (e) { showToast("Delete failed", "error"); }
-});
+window.deleteProduct = (id) => {
+    const p = currentProducts.find(x => x.id === id);
+    const carName = p ? `${productBrandName(p)} ${p.name || ""}`.trim() : `car #${id}`;
+    showConfirm(`Delete ${carName}? This permanently removes the car and cannot be undone.`, async () => {
+        try { await window.productsDb.delete(id); showToast("Deleted"); loadProducts(); }
+        catch (e) { showToast("Delete failed", "error"); }
+    });
+};
 
 // --- Color Variants ---
 function addColorVariant(variant = null) {
@@ -777,10 +1062,264 @@ function renderBrands(brands) {
     `).join('');
 }
 window.editBrand = (id) => { const b = currentBrands.find(x => x.id === id); if (b) openBrandModal(b); };
-window.deleteBrand = (id) => showConfirm("Delete brand?", async () => {
-    try { await window.brandsDb.delete(id); showToast("Deleted"); loadBrands(); }
-    catch (e) { showToast("Delete failed", "error"); }
-});
+// Turn a Supabase/JS error into something readable for the toast/popup.
+function describeError(e) {
+    if (!e) return "Unknown error";
+    if (e.code === "23503") return "the database still has cars linked to this brand";
+    if (e.code === "42501") return "permission denied (are you still logged in?)";
+    const msg = e.message || e.details || e.hint || (typeof e === "string" ? e : "");
+    return msg || "Unknown error";
+}
+
+// Count cars (products) that reference this brand. Throws on error.
+async function countCarsForBrand(brandId) {
+    const { count, error } = await window.supabase
+        .from("products")
+        .select("id", { count: "exact", head: true })
+        .eq("brand_id", brandId);
+    if (error) throw error;
+    return count || 0;
+}
+
+function clearBrandAndProductCaches() {
+    if (!window.dbCache) return;
+    window.dbCache.clear("brands_all", "products_all", "products_spotlight");
+    // Per-car caches also embed the brand (products.select('*, brands(*)'))
+    try {
+        const stale = [];
+        for (let i = 0; i < localStorage.length; i++) {
+            const k = localStorage.key(i);
+            if (k && k.startsWith("products_id_")) stale.push(k);
+        }
+        window.dbCache.clear(...stale);
+    } catch (e) { /* storage unavailable: nothing cached */ }
+}
+
+async function reloadBrandsAndProducts() {
+    clearBrandAndProductCaches();
+    await loadBrands();
+    await loadProducts();
+}
+
+window.deleteBrand = async (id) => {
+    const brand = currentBrands.find(x => x.id === id);
+    const brandName = brand ? brand.name : `Brand #${id}`;
+
+    let carCount;
+    try {
+        carCount = await countCarsForBrand(id);
+    } catch (e) {
+        showToast(`Could not check cars for ${brandName}: ${describeError(e)}. Nothing was deleted.`, "error");
+        return;
+    }
+
+    if (carCount === 0) {
+        showConfirm(`Delete brand "${brandName}"? It has no cars.`, async () => {
+            try {
+                await window.brandsDb.delete(id);
+                showToast(`Brand "${brandName}" deleted`);
+            } catch (e) {
+                showToast(`Could not delete brand "${brandName}": ${describeError(e)}`, "error");
+            }
+            await reloadBrandsAndProducts();
+        });
+        return;
+    }
+
+    openMoveCarsModal(id, brandName, carCount);
+};
+
+function openMoveCarsModal(brandId, brandName, carCount) {
+    document.getElementById("move-cars-modal")?.remove();
+    const others = currentBrands.filter(b => b.id !== brandId);
+    const carsLabel = `${carCount} car${carCount === 1 ? "" : "s"}`;
+
+    const html = `
+      <div id="move-cars-modal" class="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm">
+        <div class="admin-card bg-[#1c1b1b] w-full max-w-md rounded-2xl shadow-2xl p-6 max-h-[95vh] overflow-y-auto">
+          <div class="flex items-start gap-4 mb-5">
+            <div class="w-12 h-12 rounded-full bg-amber-900/30 flex items-center justify-center text-amber-500 flex-shrink-0">
+              <span class="material-symbols-outlined text-[24px]">swap_horiz</span>
+            </div>
+            <div>
+              <h3 class="text-lg font-bold text-white">Move cars before deleting</h3>
+              <p class="text-sm text-neutral-400 mt-1">${escapeHtml(brandName)} has ${carsLabel}. Choose where to move them before deleting this brand.</p>
+            </div>
+          </div>
+
+          <div class="space-y-4">
+            <label class="flex items-start gap-3 cursor-pointer ${others.length ? "" : "opacity-50"}">
+              <input type="radio" name="move-target-mode" value="existing" class="mt-1" ${others.length ? "checked" : "disabled"} />
+              <span class="flex-1">
+                <span class="block text-sm font-medium">Move to an existing brand</span>
+                <select id="move-target-brand" class="mt-2 w-full rounded-lg px-3 py-2 text-sm outline-none" ${others.length ? "" : "disabled"}>
+                  ${others.length
+                    ? others.map(b => `<option value="${b.id}">${escapeHtml(b.name)}</option>`).join("")
+                    : '<option value="">No other brands yet</option>'}
+                </select>
+              </span>
+            </label>
+
+            <label class="flex items-start gap-3 cursor-pointer">
+              <input type="radio" name="move-target-mode" value="new" class="mt-1" ${others.length ? "" : "checked"} />
+              <span class="flex-1">
+                <span class="block text-sm font-medium">Create new brand</span>
+                <input type="text" id="move-new-brand-name" placeholder="New brand name" class="mt-2 w-full rounded-lg px-3 py-2 text-sm outline-none" />
+                <span class="block text-[11px] text-neutral-500 mt-1">Logo is optional. You can add it later with Edit.</span>
+              </span>
+            </label>
+
+            <p id="move-cars-error" class="hidden text-sm text-red-400 bg-red-900/20 border border-red-900/40 rounded-lg px-3 py-2"></p>
+            <p class="text-[11px] text-neutral-500">No cars will be deleted. The brand is only deleted after all its cars have been moved.</p>
+          </div>
+
+          <div class="flex flex-col-reverse sm:flex-row sm:justify-end gap-3 mt-6">
+            <button type="button" id="move-cars-cancel" class="px-4 py-2 rounded-lg text-sm font-medium text-gray-300 bg-white/5 hover:bg-white/10 transition-colors">Cancel</button>
+            <button type="button" id="move-cars-confirm" class="px-4 py-2 rounded-lg text-sm font-medium text-white bg-red-600 hover:bg-red-700 transition-colors disabled:opacity-50">Move cars and delete brand</button>
+          </div>
+        </div>
+      </div>`;
+
+    document.body.insertAdjacentHTML("beforeend", html);
+    const modal = document.getElementById("move-cars-modal");
+    const errEl = document.getElementById("move-cars-error");
+    const confirmBtn = document.getElementById("move-cars-confirm");
+    const cancelBtn = document.getElementById("move-cars-cancel");
+    const nameInput = document.getElementById("move-new-brand-name");
+    const select = document.getElementById("move-target-brand");
+    let busy = false;
+
+    const close = () => { if (!busy) modal.remove(); };
+    const showError = (msg) => { errEl.textContent = msg; errEl.classList.remove("hidden"); };
+    const setMode = (mode) => {
+        const r = modal.querySelector(`input[name="move-target-mode"][value="${mode}"]`);
+        if (r && !r.disabled) r.checked = true;
+    };
+
+    // Typing a name / choosing from the list selects the matching option
+    nameInput.addEventListener("focus", () => setMode("new"));
+    select.addEventListener("focus", () => setMode("existing"));
+    select.addEventListener("change", () => setMode("existing"));
+    cancelBtn.addEventListener("click", close);
+    modal.addEventListener("click", (e) => { if (e.target === modal) close(); });
+
+    confirmBtn.addEventListener("click", async () => {
+        errEl.classList.add("hidden");
+        const mode = modal.querySelector('input[name="move-target-mode"]:checked')?.value;
+
+        // Validate before touching the database
+        let targetId = null;
+        let targetName = "";
+        let newName = "";
+        if (mode === "existing") {
+            targetId = parseInt(select.value, 10);
+            const t = others.find(b => b.id === targetId);
+            if (!t) { showError("Choose a brand to move the cars to."); return; }
+            targetName = t.name;
+        } else if (mode === "new") {
+            newName = nameInput.value.trim();
+            if (!newName) { showError("Enter a name for the new brand."); nameInput.focus(); return; }
+            const dup = currentBrands.find(b => (b.name || "").trim().toLowerCase() === newName.toLowerCase());
+            if (dup) { showError(`A brand named "${dup.name}" already exists. Choose it from the list instead.`); return; }
+            targetName = newName;
+        } else {
+            showError("Choose where to move the cars.");
+            return;
+        }
+
+        busy = true;
+        confirmBtn.disabled = true;
+        cancelBtn.disabled = true;
+        confirmBtn.textContent = "Working...";
+
+        const result = await moveCarsAndDeleteBrand(brandId, brandName, mode, targetId, newName);
+
+        busy = false;
+        if (result.ok) {
+            modal.remove();
+            showToast(`Moved ${result.moved} car${result.moved === 1 ? "" : "s"} to "${targetName}" and deleted "${brandName}"`);
+        } else {
+            confirmBtn.disabled = false;
+            cancelBtn.disabled = false;
+            confirmBtn.textContent = "Move cars and delete brand";
+            // A new brand was created before the failure: offer it in the list so a retry reuses it
+            if (result.createdBrand && !others.some(b => b.id === result.createdBrand.id)) {
+                others.push(result.createdBrand);
+                if (!select.querySelector("option[value]:not([value=''])")) select.innerHTML = "";
+                select.insertAdjacentHTML("beforeend", `<option value="${result.createdBrand.id}">${escapeHtml(result.createdBrand.name)}</option>`);
+                select.disabled = false;
+                const existingRadio = modal.querySelector('input[name="move-target-mode"][value="existing"]');
+                existingRadio.disabled = false;
+                existingRadio.closest("label").classList.remove("opacity-50");
+                select.value = String(result.createdBrand.id);
+                setMode("existing");
+                nameInput.value = "";
+            }
+            showError(result.message);
+            showToast(`Brand not deleted: ${result.step} failed`, "error");
+        }
+        await reloadBrandsAndProducts();
+    });
+}
+
+// Order: (1) create new brand if requested, (2) move cars, (3) re-count, (4) delete only if 0 left.
+// Stops at the first failure and deletes nothing. Never deletes cars.
+async function moveCarsAndDeleteBrand(oldBrandId, oldBrandName, mode, targetId, newName) {
+    let createdBrand = null;
+
+    if (mode === "new") {
+        try {
+            createdBrand = await window.brandsDb.create({ name: newName });
+            targetId = createdBrand.id;
+        } catch (e) {
+            return { ok: false, createdBrand, step: "Step 1 (create new brand)",
+                message: `Step 1 failed: could not create the new brand "${newName}" (${describeError(e)}). Nothing was moved or deleted.` };
+        }
+    }
+
+    const createdNote = createdBrand ? ` The new brand "${newName}" was created and has been kept.` : "";
+
+    if (!targetId || targetId === oldBrandId) {
+        return { ok: false, createdBrand, step: "Step 2 (move cars)",
+            message: `Step 2 failed: no valid target brand.${createdNote} Nothing was deleted.` };
+    }
+
+    let moved = 0;
+    try {
+        const { data, error } = await window.supabase
+            .from("products")
+            .update({ brand_id: targetId })
+            .eq("brand_id", oldBrandId)
+            .select("id");
+        if (error) throw error;
+        moved = Array.isArray(data) ? data.length : 0;
+        if (window.dbCache && Array.isArray(data)) window.dbCache.clear(...data.map(r => `products_id_${r.id}`));
+    } catch (e) {
+        return { ok: false, createdBrand, step: "Step 2 (move cars)",
+            message: `Step 2 failed: could not move the cars from "${oldBrandName}" (${describeError(e)}).${createdNote} No cars or brands were deleted.` };
+    }
+
+    let remaining;
+    try {
+        remaining = await countCarsForBrand(oldBrandId);
+    } catch (e) {
+        return { ok: false, createdBrand, step: "Step 3 (re-count cars)",
+            message: `Step 3 failed: moved ${moved} car(s) but could not re-check "${oldBrandName}" (${describeError(e)}).${createdNote} The brand was NOT deleted, to be safe. Try again.` };
+    }
+    if (remaining > 0) {
+        return { ok: false, createdBrand, step: "Step 3 (re-count cars)",
+            message: `Step 3 failed: "${oldBrandName}" still has ${remaining} car(s) after the move (moved ${moved}).${createdNote} The brand was NOT deleted.` };
+    }
+
+    try {
+        await window.brandsDb.delete(oldBrandId);
+    } catch (e) {
+        return { ok: false, createdBrand, step: "Step 4 (delete brand)",
+            message: `Step 4 failed: all ${moved} car(s) were moved, but deleting "${oldBrandName}" failed (${describeError(e)}).${createdNote} You can try deleting it again.` };
+    }
+
+    return { ok: true, moved };
+}
 async function handleSaveBrand(e) {
     e.preventDefault();
     const btn = document.getElementById("save-brand-btn");
